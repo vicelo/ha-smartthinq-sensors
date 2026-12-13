@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from enum import Enum
 import logging
+from time import time
 
 from ..backports.functools import cached_property
 from ..const import AirConditionerFeatures, TemperatureUnit
@@ -15,6 +16,7 @@ from ..device_info import DeviceInfo
 from ..model_info import TYPE_RANGE
 
 AWHP_MODEL_TYPE = ["AWHP", "SAC_AWHP"]
+AWHP_CLOCK_SKEW_SECONDS = 300
 
 SUPPORT_AIR_POLUTION = ["SupportAirPolution", "support.airPolution"]
 SUPPORT_OPERATION_MODE = ["SupportOpMode", "support.airState.opMode"]
@@ -295,6 +297,7 @@ class AirConditionerDevice(Device):
         )
 
         self._temperature_step = TEMP_STEP_WHOLE
+        self._last_awhp_timestamp: int | None = None
         self._duct_zones = {}
 
         self._current_power = None
@@ -940,6 +943,29 @@ class AirConditionerDevice(Device):
         if not self.is_air_to_water:
             self._filter_status = await self.get_filter_state_v2()
 
+    def _accept_awhp_snapshot(self, snapshot: dict) -> bool:
+        """Track the last ThinQ timestamp across device status resets."""
+        try:
+            timestamp = float(snapshot.get("timestamp"))
+        except (TypeError, ValueError, OverflowError):
+            timestamp = 0.0
+
+        # Expect a 13-digit Unix time in milliseconds. A bad clock must
+        # neither pin the device in the future nor undo a disconnect.
+        latest_ms = (time() + AWHP_CLOCK_SKEW_SECONDS) * 1000
+        if (
+            not timestamp.is_integer()
+            or not 1_000_000_000_000 <= timestamp <= latest_ms
+        ):
+            # Keep normal polling for devices that never supply a timestamp.
+            return self._last_awhp_timestamp is None
+
+        last = self._last_awhp_timestamp
+        if last is not None and timestamp <= last:
+            return False
+        self._last_awhp_timestamp = int(timestamp)
+        return True
+
     async def poll(self) -> AirConditionerStatus | None:
         """Poll the device's current state."""
         res = await self._device_poll(
@@ -948,6 +974,14 @@ class AirConditionerDevice(Device):
             thinq2_query_device=True,
         )
         if not res:
+            return None
+
+        # Count a replay like a missed poll, before replacing any readings.
+        if (
+            not self._should_poll
+            and self.is_air_to_water
+            and not self._accept_awhp_snapshot(res)
+        ):
             return None
 
         # update power for ACv1
@@ -1058,7 +1092,10 @@ class AirConditionerStatus(DeviceStatus):
 
     def _str_to_temp(self, str_temp):
         """Convert a string to either an `int` or a `float` temperature."""
-        temp = self._str_to_num(str_temp)
+        try:
+            temp = self._str_to_num(str_temp)
+        except (TypeError, ValueError, OverflowError):
+            return None
         if not temp:  # value 0 return None!!!
             return None
         return self._device.conv_temp_unit(temp)
@@ -1067,7 +1104,10 @@ class AirConditionerStatus(DeviceStatus):
         """Get current operation."""
         if self._operation is None:
             key = self._get_state_key(STATE_OPERATION)
-            operation = self.lookup_enum(key, True)
+            try:
+                operation = self.lookup_enum(key, True)
+            except (TypeError, ValueError, OverflowError):
+                return None
             if not operation:
                 return None
             self._operation = operation
@@ -1197,19 +1237,19 @@ class AirConditionerStatus(DeviceStatus):
         """Return room temperature."""
         key = self._get_state_key(STATE_CURRENT_TEMP)
         value = self._str_to_temp(self._data.get(key))
+        if value is None:
+            return None
         return self._update_feature(AirConditionerFeatures.ROOM_TEMP, value, False)
 
     @property
     def current_temp(self):
         """Return current temperature."""
         if self._current_temp is None:
-            curr_temp = None
-            mode = self.awhp_temp_mode
-            if mode and mode == AWHP_MODE_WATER:
-                curr_temp = self.water_out_current_temp
-            if curr_temp is None:
-                curr_temp = self.room_temp
-            self._current_temp = curr_temp
+            source = self.awhp_temp_mode
+            if source == AWHP_MODE_WATER:
+                self._current_temp = self.water_out_current_temp
+            elif source == AWHP_MODE_AIR or not self._device.is_air_to_water:
+                self._current_temp = self.room_temp
         return self._current_temp
 
     @property
@@ -1388,6 +1428,8 @@ class AirConditionerStatus(DeviceStatus):
             return None
         key = self._get_state_key(STATE_WATER_IN_TEMP)
         value = self._str_to_temp(self._data.get(key))
+        if value is None:
+            return None
         return self._update_feature(AirConditionerFeatures.WATER_IN_TEMP, value, False)
 
     @property
@@ -1397,6 +1439,8 @@ class AirConditionerStatus(DeviceStatus):
             return None
         key = self._get_state_key(STATE_WATER_OUT_TEMP)
         value = self._str_to_temp(self._data.get(key))
+        if value is None:
+            return None
         return self._update_feature(AirConditionerFeatures.WATER_OUT_TEMP, value, False)
 
     @property
