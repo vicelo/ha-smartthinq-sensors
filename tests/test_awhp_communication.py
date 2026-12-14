@@ -1,5 +1,6 @@
 """Home Assistant availability and command handling for ThinQ heat pumps."""
 
+from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -27,7 +28,7 @@ OP_MODE = "airState.opMode"
 SOURCE = "airState.miscFuncState.awhpTempSwitch"
 TARGET = "airState.tempState.target"
 OUTLET = "airState.tempState.outWaterCurrent"
-STAMP = 1_700_000_000_000
+STAMP = int(time() * 1000) - 60_000  # A recent, advancing test clock.
 HEATING = {
     POWER: 1,
     OP_MODE: 4,
@@ -246,3 +247,281 @@ async def test_failed_command_is_not_replayed_or_assumed(hass, pump, failure):
     read.return_value = {"snapshot": {**HEATING, TARGET: 45}}
     await coordinator.async_refresh()
     assert hass.states.get(entity_id).attributes["temperature"] == 45
+
+
+WATTS = "airState.energy.onCurrent"
+INLET = "airState.tempState.inWaterCurrent"
+IDLE = {**HEATING, POWER: 0, "online": True, WATTS: 0, INLET: 17, "timestamp": STAMP}
+
+
+@pytest.mark.parametrize("pump", [("AWHP", IDLE)], indirect=True)
+async def test_cached_online_standby_is_not_a_disconnect(hass, pump):
+    entity_id, coordinator, read, write = pump
+    watts = next(
+        s
+        for s in hass.states.async_all("sensor")
+        if s.attributes.get("unit_of_measurement") == "W"
+    )
+    inlet = next(
+        s for s in hass.states.async_all("sensor") if s.state in ("17", "17.0")
+    )
+    assert float(watts.state) == 0
+    for _ in range(10):
+        await coordinator.async_refresh()
+    state = hass.states.get(entity_id)
+    assert state.state == "off"
+    assert state.attributes["assumed_state"]
+    assert state.attributes["thinq_report"] == "standby"
+    assert state.attributes["thinq_timestamp_ms"] == STAMP
+    assert state.attributes["current_temperature"] is None
+    assert hass.states.get(watts.entity_id).state == "unknown"
+    assert hass.states.get(inlet.entity_id).state == "unknown"
+    assert all(c.args[1] == "allEventEnable" for c in write.await_args_list)
+
+    read.return_value = {
+        "snapshot": {**IDLE, "timestamp": STAMP + 1, POWER: 1, WATTS: 1900}
+    }
+    await coordinator.async_refresh()
+    assert hass.states.get(entity_id).state == "heat"
+    assert not hass.states.get(entity_id).attributes.get("assumed_state")
+    assert float(hass.states.get(watts.entity_id).state) == 1900
+    assert float(hass.states.get(inlet.entity_id).state) == 17
+
+
+@pytest.mark.parametrize("pump", [("AWHP", IDLE)], indirect=True)
+@pytest.mark.parametrize("failure", ["offline", "timeout", "empty"])
+async def test_standby_cannot_recover_from_disconnect(hass, pump, failure):
+    entity_id, coordinator, read, _ = pump
+    if failure == "offline":
+        read.return_value = {"snapshot": {**IDLE, "online": False}}
+        await coordinator.async_refresh()
+    else:
+        read.return_value = {"snapshot": {}}
+        read.side_effect = TimeoutError if failure == "timeout" else None
+        for _ in range(MAX_DISC_COUNT):
+            await coordinator.async_refresh()
+    assert hass.states.get(entity_id).state == "unavailable"
+    read.side_effect = None
+    read.return_value = {"snapshot": IDLE}
+    await coordinator.async_refresh()
+    assert hass.states.get(entity_id).state == "unavailable"
+    read.return_value = {"snapshot": {**IDLE, "timestamp": STAMP + 1}}
+    await coordinator.async_refresh()
+    assert hass.states.get(entity_id).state == "off"
+
+
+@pytest.mark.parametrize(
+    "pump", [("AWHP", {**HEATING, "timestamp": STAMP})], indirect=True
+)
+async def test_actual_setpoint_requires_a_later_thinq_observation(hass, pump):
+    entity_id, coordinator, read, write = pump
+
+    def state():
+        return hass.states.get(entity_id).attributes
+
+    await hass.services.async_call(
+        "climate",
+        "set_temperature",
+        {"entity_id": entity_id, "temperature": 45},
+        blocking=True,
+    )
+    assert state()["temperature"] == 42
+    assert state()["thinq_commands"]["target"] == "pending"
+    # A cached pre-command observation cannot confirm a matching target.
+    for stamp, value in ((STAMP + 1, 45), (int(time() * 1000) + 500, 42)):
+        read.return_value = {"snapshot": {**HEATING, TARGET: value, "timestamp": stamp}}
+        await coordinator.async_refresh()
+        assert state()["thinq_commands"]["target"] == "pending"
+    read.return_value = {
+        "snapshot": {**HEATING, TARGET: 45, "timestamp": int(time() * 1000) + 1000}
+    }
+    await coordinator.async_refresh()
+    assert state()["thinq_commands"]["target"] == "confirmed"
+    assert state()["temperature"] == 45
+    assert len([c for c in write.await_args_list if c.args[1] == "basicCtrl"]) == 1
+
+
+@pytest.mark.parametrize(
+    "pump", [("AWHP", {**IDLE, "timestamp": STAMP - 7200000})], indirect=True
+)
+async def test_restart_does_not_refresh_old_measurements(hass, pump):
+    entity_id, coordinator, read, _ = pump
+    attrs = hass.states.get(entity_id).attributes
+    assert attrs["thinq_report"] == "standby"
+    assert attrs["current_temperature"] is None
+    assert attrs["assumed_state"]
+    read.return_value = {"snapshot": {**IDLE, "timestamp": STAMP}}
+    await coordinator.async_refresh()
+    assert hass.states.get(entity_id).attributes["current_temperature"] == 19
+
+
+@pytest.mark.parametrize(
+    "pump", [("AWHP", {**HEATING, "timestamp": STAMP - 7200000})], indirect=True
+)
+async def test_restart_cannot_publish_expired_heat(hass, pump):
+    entity_id, coordinator, read, _ = pump
+    assert hass.states.get(entity_id).state == "unavailable"
+    read.return_value = {"snapshot": {**HEATING, "timestamp": STAMP}}
+    await coordinator.async_refresh()
+    assert hass.states.get(entity_id).state == "heat"
+
+
+@pytest.mark.parametrize("pump", [("AWHP", IDLE)], indirect=True)
+async def test_suspect_idle_watts_not_used_as_consumption(hass, pump):
+    entity_id, coordinator, read, _ = pump
+    watts = next(
+        s
+        for s in hass.states.async_all("sensor")
+        if s.attributes.get("unit_of_measurement") == "W"
+    )
+    for minute in (1, 6, 11, 16, 21):
+        stamp = STAMP + minute * 60000
+        with patch(
+            "custom_components.smartthinq_sensors.wideq.devices.awhp.time",
+            return_value=stamp / 1000,
+        ):
+            read.return_value = {
+                "snapshot": {
+                    **IDLE,
+                    "timestamp": stamp,
+                    WATTS: 2607,
+                    INLET: 15 + minute / 10,
+                }
+            }
+            await coordinator.async_refresh()
+    assert hass.states.get(entity_id).attributes["thinq_power"] == "suspect"
+    assert hass.states.get(watts.entity_id).state == "unknown"
+    for val, expected in [
+        (None, None),
+        (-1, None),
+        ("invalid", None),
+        (float("inf"), None),
+        (0, 0),
+        (27, 27),
+    ]:
+        stamp += 1000
+        with patch(
+            "custom_components.smartthinq_sensors.wideq.devices.awhp.time",
+            return_value=stamp / 1000,
+        ):
+            read.return_value = {"snapshot": {**IDLE, "timestamp": stamp, WATTS: val}}
+            await coordinator.async_refresh()
+        result = hass.states.get(watts.entity_id).state
+        if expected is None:
+            assert result == "unknown"
+        else:
+            assert float(result) == expected
+
+
+@pytest.mark.parametrize("pump", [("AWHP", {})], indirect=True)
+async def test_probes_appear_once_after_offline_startup(hass, pump):
+    _, coordinator, read, _ = pump
+    for offset in range(3):
+        read.return_value = {
+            "snapshot": {**IDLE, "timestamp": STAMP + offset, WATTS: 1300, POWER: 1}
+        }
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        watts = [
+            s
+            for s in hass.states.async_all("sensor")
+            if s.attributes.get("unit_of_measurement") == "W"
+        ]
+        assert len(watts) == 1
+        assert float(watts[0].state) == 1300
+
+
+@pytest.mark.parametrize("pump", [("AWHP", IDLE)], indirect=True)
+async def test_start_is_not_proof_of_heating(hass, pump):
+    entity_id, coordinator, read, write = pump
+    await hass.services.async_call(
+        "climate",
+        "set_hvac_mode",
+        {"entity_id": entity_id, "hvac_mode": "heat"},
+        blocking=True,
+    )
+    state = hass.states.get(entity_id)
+    assert state.state == "off"
+    assert state.attributes["thinq_commands"] == {
+        "operation": "pending",
+        "mode": "pending",
+    }
+    await coordinator.async_refresh()
+    assert (
+        hass.states.get(entity_id).attributes["thinq_commands"]["operation"]
+        == "pending"
+    )
+    read.return_value = {
+        "snapshot": {**HEATING, "timestamp": int(time() * 1000) + 1000}
+    }
+    await coordinator.async_refresh()
+    state = hass.states.get(entity_id)
+    assert state.state == "heat"
+    assert state.attributes["thinq_commands"] == {
+        "operation": "confirmed",
+        "mode": "confirmed",
+    }
+    assert state.attributes["water_heating_trend"] == "unknown"
+    assert [c.args[3] for c in write.await_args_list if c.args[1] == "basicCtrl"] == [
+        POWER,
+        OP_MODE,
+    ]
+
+
+@pytest.mark.parametrize("pump", [("AWHP", IDLE)], indirect=True)
+async def test_setpoint_does_not_postpone_the_next_poll(hass, pump):
+    entity_id, coordinator, read, write = pump
+    with patch.object(
+        coordinator, "async_set_updated_data", wraps=coordinator.async_set_updated_data
+    ) as reschedule:
+        read.reset_mock()
+        for value in (41, 42, 43):
+            await hass.services.async_call(
+                "climate",
+                "set_temperature",
+                {"entity_id": entity_id, "temperature": value},
+                blocking=True,
+            )
+        reschedule.assert_not_called()
+        read.assert_not_awaited()
+        assert write.await_count == 3
+        assert hass.states.get(entity_id).attributes["temperature"] == IDLE[TARGET]
+        assert (
+            hass.states.get(entity_id).attributes["thinq_commands"]["target"]
+            == "pending"
+        )
+    read.return_value = {
+        "snapshot": {**IDLE, TARGET: 43, "timestamp": int(time() * 1000) + 1000}
+    }
+    await coordinator.async_refresh()
+    assert (
+        hass.states.get(entity_id).attributes["thinq_commands"]["target"] == "confirmed"
+    )
+
+
+@pytest.mark.parametrize("pump", [("AWHP", IDLE)], indirect=True)
+async def test_partial_report_cannot_confirm_a_matching_setpoint(hass, pump):
+    entity_id, coordinator, read, _ = pump
+    await hass.services.async_call(
+        "climate",
+        "set_temperature",
+        {"entity_id": entity_id, "temperature": 45},
+        blocking=True,
+    )
+    stamp = int(time() * 1000) + 1000
+    read.return_value = {
+        "snapshot": {
+            **IDLE,
+            POWER: 1,
+            OP_MODE: "invalid",
+            TARGET: 45,
+            "timestamp": stamp,
+        }
+    }
+    await coordinator.async_refresh()
+    assert hass.states.get(entity_id).state == "unavailable"
+    read.return_value = {"snapshot": {**IDLE, POWER: 1, TARGET: 45, "timestamp": stamp}}
+    await coordinator.async_refresh()
+    state = hass.states.get(entity_id)
+    assert state.state == "heat"
+    assert state.attributes["thinq_commands"]["target"] == "unconfirmed"

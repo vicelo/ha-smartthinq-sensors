@@ -94,6 +94,21 @@ async def async_setup_entry(
 class LGEWaterHeater(CoordinatorEntity, WaterHeaterEntity):
     """Base water heater device."""
 
+    # Until the minimum supported HA version provides the native properties.
+    if not hasattr(WaterHeaterEntity, "native_temperature_unit"):
+
+        @property
+        def temperature_unit(self):
+            return self.native_temperature_unit
+
+        @property
+        def current_temperature(self):
+            return self.native_current_temperature
+
+        @property
+        def target_temperature(self):
+            return self.native_target_temperature
+
     def __init__(self, api: LGEDevice):
         """Initialize the climate."""
         super().__init__(api.coordinator)
@@ -141,7 +156,7 @@ class LGEWHWaterHeater(LGEWaterHeater):
         return self._supported_features
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         """Return the unit of measurement used by the platform."""
         if self._device.temperature_unit == TemperatureUnit.FAHRENHEIT:
             return UnitOfTemperature.FAHRENHEIT
@@ -187,12 +202,12 @@ class LGEWHWaterHeater(LGEWaterHeater):
         await self.async_set_operation_mode(STATE_OFF)
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return the current temperature."""
         return self._api.state.device_features.get(WaterHeaterFeatures.HOT_WATER_TEMP)
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the temperature we try to reach."""
         return self._api.state.target_temp
 
@@ -227,7 +242,7 @@ class LGEACWaterHeater(LGEWaterHeater):
         # self._attr_precision = self._device.hot_water_target_temperature_step
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         """Return the unit of measurement used by the platform."""
         if self._device.temperature_unit == TemperatureUnit.FAHRENHEIT:
             return UnitOfTemperature.FAHRENHEIT
@@ -264,14 +279,16 @@ class LGEACWaterHeater(LGEWaterHeater):
         await self.async_set_operation_mode(STATE_OFF)
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return the current temperature."""
+        if self._device.reports and self._device.reports.stale:
+            return None
         return self._api.state.device_features.get(
             AirConditionerFeatures.HOT_WATER_TEMP
         )
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the temperature we try to reach."""
         return self._api.state.hot_water_target_temp
 

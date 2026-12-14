@@ -14,9 +14,9 @@ from ..core_util import TempUnitConversion
 from ..device import Device, DeviceStatus
 from ..device_info import DeviceInfo
 from ..model_info import TYPE_RANGE
+from .awhp import COMMAND_FIELDS, HeatPumpReports, number
 
 AWHP_MODEL_TYPE = ["AWHP", "SAC_AWHP"]
-AWHP_CLOCK_SKEW_SECONDS = 300
 
 SUPPORT_AIR_POLUTION = ["SupportAirPolution", "support.airPolution"]
 SUPPORT_OPERATION_MODE = ["SupportOpMode", "support.airState.opMode"]
@@ -297,7 +297,6 @@ class AirConditionerDevice(Device):
         )
 
         self._temperature_step = TEMP_STEP_WHOLE
-        self._last_awhp_timestamp: int | None = None
         self._duct_zones = {}
 
         self._current_power = None
@@ -392,6 +391,24 @@ class AirConditionerDevice(Device):
             if source is None:
                 return [None, None]
             if source == AWHP_MODE_WATER:
+                if operation_mode is None and self.reports:
+                    # Until the new mode is confirmed, standalone writes must
+                    # satisfy both sets of limits.
+                    key = STATE_OPERATION_MODE[1]
+                    mode = self.reports.commands.get(key)
+                    if mode and mode.status == "pending":
+                        pending = ACMode(
+                            self.model_info.enum_name(key, str(int(mode.value)))
+                        ).name
+                        low, high = self._status.water_temperature_range()
+                        new_low, new_high = self._status.water_temperature_range(
+                            pending
+                        )
+                        if None in (low, high, new_low, new_high):
+                            return [None, None]
+                        if max(low, new_low) > min(high, new_high):
+                            return [None, None]
+                        return [max(low, new_low), min(high, new_high)]
                 return self._status.water_temperature_range(operation_mode)
         return self._air_temperature_range
 
@@ -538,6 +555,13 @@ class AirConditionerDevice(Device):
     def is_air_to_water(self):
         """Return if is a Air To Water device."""
         return self.model_info.model_type in AWHP_MODEL_TYPE
+
+    @cached_property
+    def reports(self) -> HeatPumpReports | None:
+        """Track evidence only on ThinQ 2 air-to-water equipment."""
+        if self._should_poll or not self.is_air_to_water:
+            return None
+        return HeatPumpReports()
 
     @cached_property
     def is_water_heater_supported(self):
@@ -749,9 +773,9 @@ class AirConditionerDevice(Device):
             raise ValueError(f"Target temperature out of range: {temp}")
         return conv_temp
 
-    async def set_target_temp(self, temp):
-        """Set the device's target temperature in Celsius degrees."""
-        conv_temp = self.validate_target_temp(temp)
+    async def set_target_temp(self, temp, operation_mode=None):
+        """Validate the requested mode again before sending a combined command."""
+        conv_temp = self.validate_target_temp(temp, operation_mode)
         keys = self._get_cmd_keys(CMD_STATE_TARGET_TEMP)
         await self.set(keys[0], keys[1], key=keys[2], value=conv_temp)
 
@@ -904,9 +928,18 @@ class AirConditionerDevice(Device):
         self, ctrl_key, command, *, key=None, value=None, data=None, ctrl_path=None
     ):
         """Set a device's control for `key` to `value`."""
+        track = (
+            isinstance(key, str) and key in COMMAND_FIELDS and self.reports is not None
+        )
+        if track and number(value) is None:
+            raise ValueError(f"Invalid heat pump command for {key}")
+        issued = int(time() * 1000)
         await super().set(
             ctrl_key, command, key=key, value=value, data=data, ctrl_path=ctrl_path
         )
+        if track:
+            self.reports.sent(key, value, issued)
+            return
         if self._status:
             self._status.update_status(key, value)
 
@@ -943,29 +976,6 @@ class AirConditionerDevice(Device):
         if not self.is_air_to_water:
             self._filter_status = await self.get_filter_state_v2()
 
-    def _accept_awhp_snapshot(self, snapshot: dict) -> bool:
-        """Track the last ThinQ timestamp across device status resets."""
-        try:
-            timestamp = float(snapshot.get("timestamp"))
-        except (TypeError, ValueError, OverflowError):
-            timestamp = 0.0
-
-        # Expect a 13-digit Unix time in milliseconds. A bad clock must
-        # neither pin the device in the future nor undo a disconnect.
-        latest_ms = (time() + AWHP_CLOCK_SKEW_SECONDS) * 1000
-        if (
-            not timestamp.is_integer()
-            or not 1_000_000_000_000 <= timestamp <= latest_ms
-        ):
-            # Keep normal polling for devices that never supply a timestamp.
-            return self._last_awhp_timestamp is None
-
-        last = self._last_awhp_timestamp
-        if last is not None and timestamp <= last:
-            return False
-        self._last_awhp_timestamp = int(timestamp)
-        return True
-
     async def poll(self) -> AirConditionerStatus | None:
         """Poll the device's current state."""
         res = await self._device_poll(
@@ -973,15 +983,9 @@ class AirConditionerDevice(Device):
             additional_poll_interval_v2=ADD_FEAT_POLL_INTERVAL,
             thinq2_query_device=True,
         )
-        if not res:
-            return None
-
-        # Count a replay like a missed poll, before replacing any readings.
-        if (
-            not self._should_poll
-            and self.is_air_to_water
-            and not self._accept_awhp_snapshot(res)
-        ):
+        if not res or not isinstance(res, dict):
+            if self.reports:
+                self.reports.missed()
             return None
 
         # update power for ACv1
@@ -989,7 +993,22 @@ class AirConditionerDevice(Device):
             if self._current_power is not None:
                 res[STATE_POWER_V1] = self._current_power
 
-        self._status = AirConditionerStatus(self, res, previous=self._status)
+        status = AirConditionerStatus(self, res, previous=self._status)
+        if reports := self.reports:
+            valid = status.operation is not None and (
+                not status.is_on or status.operation_mode is not None
+            )
+            if not reports.accept(res, valid_operation=valid):
+                return None
+            reports.observe_heat(
+                res,
+                water_heat=(
+                    status.is_on
+                    and status.operation_mode == ACMode.HEAT.name
+                    and status.awhp_temp_mode == AWHP_MODE_WATER
+                ),
+            )
+        self._status = status
         # adjust temperature step
         if self._temperature_step == TEMP_STEP_WHOLE:
             self._adjust_temperature_step(self._status.target_temp)
@@ -1275,9 +1294,13 @@ class AirConditionerStatus(DeviceStatus):
     def energy_current(self):
         """Return current energy usage."""
         key = self._get_state_key(STATE_POWER)
-        if (value := self.to_int_or_none(self._data.get(key))) is None:
+        if self._device.is_air_to_water:
+            value = number(self._data.get(key))
+            if value is None or value < 0:
+                return None
+        elif (value := self.to_int_or_none(self._data.get(key))) is None:
             return None
-        if value <= 50 and not self.is_on:
+        elif value <= 50 and not self.is_on:
             # decrease power for devices that always return 50 when standby
             value = 5
         return self._update_feature(AirConditionerFeatures.ENERGY_CURRENT, value, False)

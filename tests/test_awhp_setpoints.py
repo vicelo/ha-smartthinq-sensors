@@ -1,5 +1,6 @@
 """Regression tests for the active setpoint limits of an air-to-water heat pump."""
 
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
@@ -407,3 +408,56 @@ async def test_contradictory_bounds_block_writes_until_corrected(make_pump):
     write.assert_not_awaited()
     await report({WATER_MAX: 65})
     assert (climate.min_temp, climate.max_temp) == (20, 65)
+
+
+@pytest.mark.parametrize(
+    ("unit", "desired", "tank_temp"),
+    [(TemperatureUnit.CELSIUS, 45, 40), (TemperatureUnit.FAHRENHEIT, 113, 104)],
+)
+async def test_space_and_hot_water_confirm_independently(
+    make_pump, unit, desired, tank_temp
+):
+    now = int(time.time() * 1000)
+    initial = {
+        **WATER_LIMITS,
+        TARGET: 35,
+        TANK_TARGET: 40,
+        TANK_MIN: 35,
+        TANK_MAX: 55,
+        "airState.tempState.outWaterCurrent": 20,
+        "timestamp": now - 10000,
+    }
+    climate, tank, report, write = await make_pump(unit, **initial)
+    assert climate.native_current_temperature == (20 if desired == 45 else 68)
+    assert tank.native_target_temperature == tank_temp
+    await climate.async_set_temperature(temperature=desired)
+    await tank.async_set_temperature(temperature=desired)
+    assert write.await_args_list == [
+        expected_command(TARGET, 45),
+        expected_command(TANK_TARGET, 45),
+    ]
+    assert climate.native_target_temperature != desired
+    assert tank.native_target_temperature == tank_temp
+    await report({**initial, TARGET: 45, "timestamp": now + 3000})
+    assert climate.native_target_temperature == desired
+    assert tank.native_target_temperature == tank_temp
+    assert climate.extra_state_attributes["thinq_commands"] == {
+        "target": "confirmed",
+        "hot_water_target": "pending",
+    }
+    await report({**initial, TARGET: 45, TANK_TARGET: 45, "timestamp": now + 6000})
+    assert tank.native_target_temperature == desired
+    assert (
+        climate.extra_state_attributes["thinq_commands"]["hot_water_target"]
+        == "confirmed"
+    )
+
+
+async def test_unconfirmed_change_of_mode_does_not_expand_standalone_limits(make_pump):
+    climate, _, _, write = await make_pump(**{**WATER_LIMITS, OP_MODE: 0})
+    assert (climate.min_temp, climate.max_temp) == (5, 24)
+    await climate.async_set_hvac_mode("heat")
+    assert (climate.min_temp, climate.max_temp) == (20, 24)
+    with pytest.raises(ValueError, match="out of range"):
+        await climate.async_set_temperature(temperature=45)
+    assert write.await_args_list == [expected_command(OP_MODE, "4")]

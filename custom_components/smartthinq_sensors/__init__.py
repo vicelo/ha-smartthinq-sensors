@@ -296,7 +296,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     try:
         lge_devices, unsupported_devices, discovered_devices = await lge_devices_setup(
-            hass, client
+            hass, client, entry.entry_id
         )
     except Exception as exc:  # pylint: disable=broad-except
         if log_info:
@@ -393,13 +393,19 @@ class LGEDevice:
     """Generic class that represents a LGE device."""
 
     def __init__(
-        self, device: ThinQDevice, hass: HomeAssistant, root_dev_id: str | None = None
+        self,
+        device: ThinQDevice,
+        hass: HomeAssistant,
+        root_dev_id: str | None = None,
+        *,
+        entry_id: str | None = None,
     ):
         """initialize a LGE Device."""
 
         self._device = device
         self._hass = hass
         self._root_dev_id = root_dev_id
+        self._entry_id = entry_id
         self._name = device.name
         self._device_id = device.unique_id
         self._type = device.device_info.type
@@ -422,8 +428,17 @@ class LGEDevice:
         return self._available
 
     @property
+    def heat_pump_reports(self):
+        """Return the clock and command tracker for a ThinQ 2 heat pump."""
+        if self._type == DeviceType.AC:
+            return self._device.reports
+        return None
+
+    @property
     def assumed_state(self) -> bool:
         """Return True if unable to access real state of the entity."""
+        if reports := self.heat_pump_reports:
+            return self._available and reports.stale
         return self._available and self._disc_count >= MAX_DISC_COUNT
 
     @property
@@ -464,7 +479,7 @@ class LGEDevice:
     @property
     def device_info(self) -> DeviceInfo:
         """Return device info for the device."""
-        data = DeviceInfo(
+        data = dict(
             identifiers={(DOMAIN, self._device_id)},
             name=self._name,
             manufacturer="LG",
@@ -475,9 +490,18 @@ class LGEDevice:
         if self._mac and not self._root_dev_id:
             data["connections"] = {(dr.CONNECTION_NETWORK_MAC, self._mac)}
         if self._root_dev_id:
-            data["via_device"] = (DOMAIN, self._root_dev_id)
+            registry = dr.async_get(self._hass)
+            identifier = (DOMAIN, self._root_dev_id)
+            if not hasattr(registry, "async_get_device_by_identifier"):
+                data["via_device"] = identifier
+            elif self._entry_id and (
+                parent := registry.async_get_device_by_identifier(
+                    identifier, self._entry_id
+                )
+            ):
+                data["via_device_id"] = parent.id
 
-        return data
+        return DeviceInfo(**data)
 
     @property
     def coordinator(self) -> DataUpdateCoordinator | None:
@@ -503,7 +527,12 @@ class LGEDevice:
     def async_set_updated(self):
         """Manually update state and notify coordinator entities."""
         if self._coordinator:
-            self._coordinator.async_set_updated_data(self._state)
+            if self.heat_pump_reports:
+                # A command acknowledgement is not new telemetry. Do not reset
+                # the polling timer or mark a failed refresh successful.
+                self._coordinator.async_update_listeners()
+            else:
+                self._coordinator.async_set_updated_data(self._state)
 
     async def _create_coordinator(self) -> None:
         """Get the coordinator for a specific device."""
@@ -538,6 +567,8 @@ class LGEDevice:
             state = await self._device.poll()
 
         except (MonitorRefreshError, NotConnectedError):
+            if reports := self.heat_pump_reports:
+                reports.missed()
             # These exceptions are raised when device is not connected (turned off)
             # or unreachable due to network or API errors
             # If device status is "on" we reset the status, otherwise we just
@@ -551,6 +582,8 @@ class LGEDevice:
                 self._state = self._device.reset_status()
 
         except MonitorUnavailableError:
+            if reports := self.heat_pump_reports:
+                reports.disconnected()
             # This exception is raised when issue with ThinQ persist
             # In this case available is set to false and device status
             # is reset to avoid confusion when connection is restored
@@ -573,11 +606,21 @@ class LGEDevice:
         # A silent heat pump may still be heating. Only a new report can
         # restore availability after a disconnect or a failed initial poll.
         if not state and self._type == DeviceType.AC and self._device.is_air_to_water:
+            reports = self.heat_pump_reports
+            if reports and reports.kind == "standby" and self._available:
+                # The cloud answered. Keep the last confirmed OFF setting, with
+                # assumed_state and no instantaneous readings. Never revive a
+                # disconnected unit from a cache hit.
+                self._disc_count = 0
+                return
             self._available = (
                 self._available
                 and self._state.has_data
                 and self._disc_count < MAX_DISC_COUNT
+                and (not reports or reports.kind != "disconnected")
             )
+            if reports and not self._available:
+                reports.disconnected()
             return
 
         self._available = True
@@ -592,6 +635,7 @@ class LGEDevice:
 async def lge_devices_setup(
     hass: HomeAssistant,
     client: ClientAsync,
+    entry_id: str,
     discovered_devices: dict[str, list[str]] | None = None,
 ) -> tuple[
     dict[DeviceType, list[LGEDevice]],
@@ -625,7 +669,7 @@ async def lge_devices_setup(
     ):
         """Initialize a new device."""
         root_dev = None if root_dev_id == lge_dev.unique_id else root_dev_id
-        dev = LGEDevice(lge_dev, hass, root_dev)
+        dev = LGEDevice(lge_dev, hass, root_dev, entry_id=entry_id)
         if not await dev.init_device():
             _LOGGER.error(
                 "Error initializing LGE Device. Name: %s - Type: %s - InfoUrl: %s",
@@ -687,23 +731,29 @@ def cleanup_orphan_lge_devices(
 ) -> None:
     """Delete devices that are not registered in LG client app"""
 
-    # Load lg devices from registry
+    # An empty cloud response cannot establish that all devices were removed.
+    if not valid_dev_ids:
+        return
     device_registry = dr.async_get(hass)
     all_lg_dev_entries = dr.async_entries_for_config_entry(device_registry, entry_id)
 
-    # get list of valid devices
-    valid_reg_dev_ids = []
-    for device_id in valid_dev_ids:
-        dev = device_registry.async_get_device({(DOMAIN, device_id)})
-        if dev is not None:
-            valid_reg_dev_ids.append(dev.id)
-
-    # clean-up invalid devices
+    # Identifiers can occur in more than one config entry. Only compare
+    # identities owned by this entry, never a global first match.
+    valid = {(DOMAIN, device_id) for device_id in valid_dev_ids}
     for dev_entry in all_lg_dev_entries:
-        dev_id = dev_entry.id
-        if dev_id in valid_reg_dev_ids:
+        if not any(domain == DOMAIN for domain, _ in dev_entry.identifiers):
             continue
-        device_registry.async_remove_device(dev_id)
+        if not valid.isdisjoint(dev_entry.identifiers):
+            continue
+        if (
+            not hasattr(dev_entry, "config_entry_id")
+            and len(dev_entry.config_entries) > 1
+        ):
+            device_registry.async_update_device(
+                dev_entry.id, remove_config_entry_id=entry_id
+            )
+        else:
+            device_registry.async_remove_device(dev_entry.id)
 
 
 @callback
@@ -718,7 +768,7 @@ def start_devices_discovery(
 
         old_devs = hass.data[DOMAIN][DISCOVERED_DEVICES]
         lge_devs, unsupported_devs, new_devs = await lge_devices_setup(
-            hass, client, old_devs
+            hass, client, entry.entry_id, old_devs
         )
         hass.data[DOMAIN][DISCOVERED_DEVICES] = new_devs
 

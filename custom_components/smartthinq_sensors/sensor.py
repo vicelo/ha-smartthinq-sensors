@@ -17,7 +17,6 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
-    CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
     PERCENTAGE,
     STATE_UNAVAILABLE,
     EntityCategory,
@@ -28,8 +27,21 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback, current_platform
-from homeassistant.helpers.typing import UNDEFINED
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+try:
+    from homeassistant.const import UnitOfDensity
+except ImportError:  # Older HA releases
+    from homeassistant.const import (
+        CONCENTRATION_MICROGRAMS_PER_CUBIC_METER as MICROGRAMS_PER_CUBIC_METER,
+    )
+else:
+    MICROGRAMS_PER_CUBIC_METER = UnitOfDensity.MICROGRAMS_PER_CUBIC_METER
+
+try:
+    from homeassistant.helpers.typing import Undefined
+except ImportError:  # Older HA releases
+    from homeassistant.helpers.typing import UNDEFINED as Undefined
 
 from . import LGEDevice
 from .const import (
@@ -271,21 +283,21 @@ AC_SENSORS: tuple[ThinQSensorEntityDescription, ...] = (
         name="PM1",
         state_class=SensorStateClass.MEASUREMENT,
         device_class=SensorDeviceClass.PM1,
-        native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+        native_unit_of_measurement=MICROGRAMS_PER_CUBIC_METER,
     ),
     ThinQSensorEntityDescription(
         key=AirConditionerFeatures.PM10,
         name="PM10",
         state_class=SensorStateClass.MEASUREMENT,
         device_class=SensorDeviceClass.PM10,
-        native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+        native_unit_of_measurement=MICROGRAMS_PER_CUBIC_METER,
     ),
     ThinQSensorEntityDescription(
         key=AirConditionerFeatures.PM25,
         name="PM2.5",
         state_class=SensorStateClass.MEASUREMENT,
         device_class=SensorDeviceClass.PM25,
-        native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+        native_unit_of_measurement=MICROGRAMS_PER_CUBIC_METER,
     ),
     ThinQSensorEntityDescription(
         key=AirConditionerFeatures.FILTER_MAIN_LIFE,
@@ -406,21 +418,21 @@ AIR_PURIFIER_SENSORS: tuple[ThinQSensorEntityDescription, ...] = (
         name="PM1",
         state_class=SensorStateClass.MEASUREMENT,
         device_class=SensorDeviceClass.PM1,
-        native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+        native_unit_of_measurement=MICROGRAMS_PER_CUBIC_METER,
     ),
     ThinQSensorEntityDescription(
         key=AirPurifierFeatures.PM10,
         name="PM10",
         state_class=SensorStateClass.MEASUREMENT,
         device_class=SensorDeviceClass.PM10,
-        native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+        native_unit_of_measurement=MICROGRAMS_PER_CUBIC_METER,
     ),
     ThinQSensorEntityDescription(
         key=AirPurifierFeatures.PM25,
         name="PM2.5",
         state_class=SensorStateClass.MEASUREMENT,
         device_class=SensorDeviceClass.PM25,
-        native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+        native_unit_of_measurement=MICROGRAMS_PER_CUBIC_METER,
     ),
     ThinQSensorEntityDescription(
         key=AirPurifierFeatures.FILTER_MAIN_LIFE,
@@ -583,6 +595,33 @@ async def async_setup_entry(
 
     _LOGGER.debug("Starting LGE ThinQ sensors setup...")
 
+    def _discover_on_recovery(api: LGEDevice, existing: set[str]) -> None:
+        """Discover probes on the first usable poll after a failed startup."""
+
+        @callback
+        def _stop() -> None:
+            nonlocal unsubscribe
+            if unsubscribe:
+                unsubscribe()
+                unsubscribe = None
+
+        @callback
+        def _add_missing() -> None:
+            if not api.available or not api.state.has_data:
+                return
+            _stop()
+            _ = api.state.device_features
+            sensors = [
+                LGESensor(api, desc, get_wrapper_device(api, api.type))
+                for desc in SENSOR_ENTITIES[api.type]
+                if desc.key not in existing and _sensor_exist(api, desc)
+            ]
+            if sensors:
+                async_add_entities(sensors)
+
+        unsubscribe = api.coordinator.async_add_listener(_add_missing)
+        entry.async_on_unload(_stop)
+
     @callback
     def _async_discover_device(lge_devices: dict) -> None:
         """Add entities for a discovered ThinQ device."""
@@ -606,6 +645,14 @@ async def async_setup_entry(
         ]
 
         async_add_entities(lge_sensors + lge_common_sensors)
+        for api in lge_devices.get(DeviceType.AC, []):
+            if api.heat_pump_reports and not api.available:
+                known = {
+                    desc.key
+                    for desc in SENSOR_ENTITIES[api.type]
+                    if _sensor_exist(api, desc)
+                }
+                _discover_on_recovery(api, known)
 
     _async_discover_device(lge_cfg_devices)
 
@@ -657,7 +704,7 @@ class LGESensor(CoordinatorEntity, SensorEntity):
         if description.key != DEFAULT_SENSOR:
             self._attr_unique_id += f"-{description.key}"
         self._attr_device_info = api.device_info
-        if not description.translation_key and description.name is UNDEFINED:
+        if not description.translation_key and description.name is Undefined:
             self._attr_name = get_entity_name(api, description.key)
         self._is_default = description.key == DEFAULT_SENSOR
 
@@ -676,6 +723,21 @@ class LGESensor(CoordinatorEntity, SensorEntity):
         """Return the state of the sensor."""
         if not self.available:
             return STATE_UNAVAILABLE
+        if reports := self._api.heat_pump_reports:
+            key = self.entity_description.key
+            if reports.stale and key in (
+                AirConditionerFeatures.ENERGY_CURRENT,
+                AirConditionerFeatures.WATER_IN_TEMP,
+                AirConditionerFeatures.WATER_OUT_TEMP,
+                AirConditionerFeatures.HOT_WATER_TEMP,
+                AirConditionerFeatures.ROOM_TEMP,
+            ):
+                return None
+            if (
+                key == AirConditionerFeatures.ENERGY_CURRENT
+                and reports.power == "suspect"
+            ):
+                return None
         return self._get_sensor_state()
 
     @property

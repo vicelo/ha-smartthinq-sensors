@@ -42,9 +42,13 @@ def _async_get_diagnostics(
 
     lg_device_id = None
     if device:
-        lg_device_id = next(iter(device.identifiers))[1]
+        lg_device_id = next(
+            (value for domain, value in device.identifiers if domain == DOMAIN), None
+        )
+        if lg_device_id is None:
+            return {**diag_data, LGE_DEVICES: {}}
 
-    devs_data = _async_devices_as_dict(hass, lg_device_id)
+    devs_data = _async_devices_as_dict(hass, entry.entry_id, lg_device_id)
     diag_data[LGE_DEVICES] = devs_data
 
     if device:
@@ -67,7 +71,7 @@ def _async_get_diagnostics(
 
 @callback
 def _async_devices_as_dict(
-    hass: HomeAssistant, lg_device_id: str | None = None
+    hass: HomeAssistant, entry_id: str, lg_device_id: str | None = None
 ) -> dict:
     """Represent a LGE devices as a dictionary."""
 
@@ -77,7 +81,7 @@ def _async_devices_as_dict(
         lge_devs = {}
         for lge_device in devices:
             device: ThinQDevice = lge_device.device
-            if lg_device_id and device.device_info.device_id != lg_device_id:
+            if lg_device_id and lge_device.device_id != lg_device_id:
                 continue
 
             lge_devs[lge_device.unique_id] = {
@@ -87,9 +91,11 @@ def _async_devices_as_dict(
                 "model_info": device.model_info.as_dict(),
                 "device_status": device.status.as_dict if device.status else None,
                 "home_assistant": _async_device_ha_info(
-                    hass, device.device_info.device_id
+                    hass, entry_id, lge_device.device_id
                 ),
             }
+            if reports := lge_device.heat_pump_reports:
+                lge_devs[lge_device.unique_id]["heat_pump_reports"] = reports.attributes
             if lg_device_id:
                 return {dev_type.name: lge_devs}
 
@@ -100,12 +106,27 @@ def _async_devices_as_dict(
 
 
 @callback
-def _async_device_ha_info(hass: HomeAssistant, lg_device_id: str) -> dict | None:
+def _async_device_ha_info(
+    hass: HomeAssistant, entry_id: str, lg_device_id: str
+) -> dict | None:
     """Gather information how this ThinQ device is represented in Home Assistant."""
 
     device_registry = dr.async_get(hass)
     entity_registry = er.async_get(hass)
-    hass_device = device_registry.async_get_device(identifiers={(DOMAIN, lg_device_id)})
+    identifier = (DOMAIN, lg_device_id)
+    if hasattr(device_registry, "async_get_device_by_identifier"):
+        hass_device = device_registry.async_get_device_by_identifier(
+            identifier, entry_id
+        )
+    else:
+        hass_device = next(
+            (
+                dev
+                for dev in dr.async_entries_for_config_entry(device_registry, entry_id)
+                if identifier in dev.identifiers
+            ),
+            None,
+        )
     if not hass_device:
         return None
 
@@ -127,7 +148,7 @@ def _async_device_ha_info(hass: HomeAssistant, lg_device_id: str) -> dict | None
     )
 
     for entity_entry in hass_entities:
-        if entity_entry.platform != DOMAIN:
+        if entity_entry.platform != DOMAIN or entity_entry.config_entry_id != entry_id:
             continue
         state = hass.states.get(entity_entry.entity_id)
         state_dict = None

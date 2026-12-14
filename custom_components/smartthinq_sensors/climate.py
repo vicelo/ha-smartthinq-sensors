@@ -178,6 +178,21 @@ class LGEClimate(CoordinatorEntity, ClimateEntity):
 
     _enable_turn_on_off_backwards_compatibility = False
 
+    # Until the minimum supported HA version provides the native properties.
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+
+        @property
+        def temperature_unit(self):
+            return self.native_temperature_unit
+
+        @property
+        def current_temperature(self):
+            return self.native_current_temperature
+
+        @property
+        def target_temperature(self):
+            return self.native_target_temperature
+
     def __init__(self, api: LGEDevice):
         """Initialize the climate."""
         super().__init__(api.coordinator)
@@ -188,6 +203,11 @@ class LGEClimate(CoordinatorEntity, ClimateEntity):
     def available(self) -> bool:
         """Return True if entity is available."""
         return self._api.available
+
+    @property
+    def native_current_temperature(self) -> float | None:
+        """Refrigerator zones do not report the measured temperature."""
+        return None
 
     async def async_set_sleep_time(self, sleep_time: int) -> None:
         """Call the set sleep time command for AC devices."""
@@ -278,7 +298,7 @@ class LGEACClimate(LGEClimate):
         return self._device.target_temperature_step
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         """Return the unit of measurement used by the platform."""
         if self._device.temperature_unit == TemperatureUnit.FAHRENHEIT:
             return UnitOfTemperature.FAHRENHEIT
@@ -295,6 +315,20 @@ class LGEACClimate(LGEClimate):
             and state.operation is not None
             and (not state.is_on or state.operation_mode is not None)
         )
+
+    @property
+    def assumed_state(self) -> bool:
+        """Identify cached standby and missed polls without claiming live heat."""
+        return (
+            self._api.assumed_state if self._device.reports else super().assumed_state
+        )
+
+    @property
+    def extra_state_attributes(self):
+        """Expose the evidence behind the heat pump state without extra polling."""
+        if reports := self._device.reports:
+            return reports.attributes
+        return super().extra_state_attributes
 
     @property
     def hvac_mode(self) -> HVACMode:
@@ -370,8 +404,10 @@ class LGEACClimate(LGEClimate):
         return [PRESET_NONE] + list(modes.values())
 
     @property
-    def current_temperature(self) -> float:
-        """Return the current temperature."""
+    def native_current_temperature(self) -> float | None:
+        """Return the current temperature from a usable report."""
+        if self._device.reports and self._device.reports.stale:
+            return None
         return self._api.state.current_temp
 
     @property
@@ -379,13 +415,14 @@ class LGEACClimate(LGEClimate):
         return self._api.state.device_features.get(AirConditionerFeatures.HUMIDITY)
 
     @property
-    def target_temperature(self) -> float:
+    def native_target_temperature(self) -> float:
         """Return the temperature we try to reach."""
         return self._api.state.target_temp
 
     async def async_set_temperature(self, **kwargs) -> None:
         """Set new target temperature."""
         new_temp = kwargs.get(ATTR_TEMPERATURE)
+        operation_mode = None
         if hvac_mode := kwargs.get(ATTR_HVAC_MODE):
             # HA checks the current range. Check the requested range before
             # sending any power or mode command in a combined service call.
@@ -394,15 +431,14 @@ class LGEACClimate(LGEClimate):
                 and new_temp is not None
                 and hvac_mode != HVACMode.OFF
             ):
-                self._device.validate_target_temp(
-                    new_temp, self._operation_mode_for(hvac_mode)
-                )
+                operation_mode = self._operation_mode_for(hvac_mode)
+                self._device.validate_target_temp(new_temp, operation_mode)
             await self.async_set_hvac_mode(HVACMode(hvac_mode))
             if hvac_mode == HVACMode.OFF:
                 return
 
         if new_temp is not None:
-            await self._device.set_target_temp(new_temp)
+            await self._device.set_target_temp(new_temp, operation_mode)
             self._api.async_set_updated()
 
     @property
@@ -519,7 +555,7 @@ class LGERefrigeratorClimate(LGEClimate):
         return self._wrap_device.device.target_temperature_step
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         """Return the unit of measurement used by the platform."""
         if self._api.state:
             unit = self._api.state.temp_unit
@@ -527,7 +563,7 @@ class LGERefrigeratorClimate(LGEClimate):
         return UnitOfTemperature.CELSIUS
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the temperature we try to reach."""
         target_temp = self.entity_description.temp_fn(self._wrap_device)
         if target_temp is None:
