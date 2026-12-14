@@ -140,3 +140,109 @@ def test_repeated_requests_cannot_mask_a_flat_circuit():
         reports.sent(TARGET, 45, START + minute * 60000 - 100)
         feed(reports, minute)
     assert reports.heating == "no_rise"
+
+
+OP = "airState.operation"
+SECOND = "airState.2nd.operation"
+DUAL = {
+    SECOND: 1,
+    "airState.diagCode": 0,
+    "airState.miscFuncState.hotWater": 0,
+    "airState.miscFuncState.awhpTempSwitch": 1,
+}
+
+
+@pytest.mark.parametrize(
+    ("command", "change", "confirmed"),
+    [
+        (257, {}, True),
+        (257, {OP: "1", SECOND: "1"}, True),
+        (257, {OP: 257}, True),
+        (257, {OP: 257, SECOND: 0}, False),
+        (257, {OP: 256}, False),
+        (257, {OP: 0}, False),
+        (257, {SECOND: 0}, False),
+        (257, {SECOND: True}, False),
+        (257, {OP: True}, False),
+        (257, {SECOND: None}, False),
+        (257, {"airState.diagCode": 4}, False),
+        (257, {"online": None}, False),
+        (257, {"online": False}, False),
+        (0, {OP: 0}, False),
+        (0, {OP: 0, SECOND: 0}, True),
+    ],
+)
+def test_split_operation_matches_only_consistent_feedback(command, change, confirmed):
+    r = HeatPumpReports(split_operation=True)
+    r.sent(OP, command, START)
+    feed(r, 1, **{**DUAL, **change})
+    assert (r.commands[OP].status == "confirmed") is confirmed
+
+
+def test_replayed_or_expired_split_feedback_cannot_confirm():
+    r = HeatPumpReports(split_operation=True)
+    feed(r, 0, **DUAL)
+    r.sent(OP, 257, START)
+    assert not feed(r, 5, timestamp=START, **DUAL)
+    assert r.commands[OP].status == "pending"
+    feed(r, 21, **DUAL)
+    assert r.commands[OP].status == "unconfirmed"
+
+
+def test_split_model_matching_is_opt_in():
+    r = HeatPumpReports()
+    r.sent(OP, 257, START)
+    feed(r, 1, **DUAL)
+    assert r.commands[OP].status == "pending"
+    assert r.heating == "unknown"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {OP: 0},
+        {SECOND: None},
+        {"airState.miscFuncState.hotWater": 1},
+        {"airState.miscFuncState.awhpTempSwitch": 0},
+        {"airState.diagCode": 3},
+        {"online": None},
+        {INLET: None},
+        {TARGET: None},
+    ],
+)
+def test_incomplete_dual_heat_cannot_trigger_flat_alert(change):
+    r = HeatPumpReports(split_operation=True)
+    for m in (0, 5, 10, 15):
+        feed(r, m, **DUAL)
+    feed(r, 20, **{**DUAL, **change})
+    assert r.heating == "unknown"
+    feed(r, 25, **DUAL)
+    assert r.heating == "observing"
+
+
+def test_split_water_observation_restarts_when_circuit_changes():
+    r = HeatPumpReports(split_operation=True)
+    for m in (0, 5, 10, 15, 20):
+        feed(r, m, **DUAL)
+    assert r.heating == "no_rise"
+    feed(r, 25, **{**DUAL, SECOND: 0})
+    assert r.heating == "observing"
+    feed(r, 30, **{**DUAL, OUTLET: 25})
+    assert r.heating == "observing"
+    feed(r, 35, **{**DUAL, OUTLET: 29})
+    assert r.heating == "rising"
+    feed(r, 40, **{**DUAL, OUTLET: 44})
+    assert r.heating == "near_target"
+
+
+def test_split_missing_second_requires_self_contained_native_ack():
+    reports = HeatPumpReports(split_operation=True)
+    reports.sent(OP, 257, START)
+    assert feed(reports, 1, **{"airState.diagCode": 0})
+    assert reports.commands[OP].status == "pending"
+    assert feed(reports, 2, **{OP: 257, "airState.diagCode": 0})
+    assert reports.commands[OP].status == "confirmed"
+    assert reports.heating == "unknown"
+    reports.sent(OP, 0, START + 121000)
+    assert feed(reports, 3, **{OP: 0, "airState.diagCode": 0})
+    assert reports.commands[OP].status == "pending"

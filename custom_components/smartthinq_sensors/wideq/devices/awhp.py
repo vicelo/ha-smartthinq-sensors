@@ -11,8 +11,11 @@ from time import time
 CLOCK_SKEW_MS = 300_000
 OBSERVATION_MS = 20 * 60_000
 MAX_SAMPLE_GAP_MS = 10 * 60_000 + 30_000
+OPERATION = "airState.operation"
+SECOND_OPERATION = "airState.2nd.operation"
+ALL_ON = 257
 COMMAND_FIELDS = {
-    "airState.operation": "operation",
+    OPERATION: "operation",
     "airState.opMode": "mode",
     "airState.tempState.target": "target",
     "airState.tempState.hotWaterTarget": "hot_water_target",
@@ -47,13 +50,14 @@ class Command:
 class HeatPumpReports:
     """Keep clock and command evidence across temporary device status resets."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, split_operation: bool = False) -> None:
+        self._split_operation = split_operation
         self.timestamp: int | None = None
         self.kind = "missing"
         self.commands: dict[str, Command] = {}
         self.heating = "unknown"
         self.power = "unknown"
-        self._baseline: tuple[int, float, float] | None = None
+        self._baseline: tuple[int, float, float, int] | None = None
         self._idle_watts: tuple[int, float] | None = None
         self._last_idle = False
         self._disconnected = False
@@ -86,6 +90,38 @@ class HeatPumpReports:
             if cmd.status == "pending":
                 cmd.status = "unconfirmed"
 
+    def _operation(self, data: dict) -> float | None:
+        """Normalize the split report only on the two-circuit AWHP."""
+        primary = number(data.get(OPERATION))
+        if not self._split_operation:
+            return primary
+        if data.get("online") is not True or number(data.get("airState.diagCode")) != 0:
+            return None
+        if SECOND_OPERATION not in data:
+            # Only the native ALL_ON value is self-contained.
+            return ALL_ON if primary == ALL_ON else None
+        secondary = number(data[SECOND_OPERATION])
+        if primary in (1, ALL_ON) and secondary == 1:
+            return ALL_ON
+        if primary in (0, 1) and secondary == 0:
+            return primary
+        return None
+
+    def _water_circuits(self, data: dict) -> int | None:
+        """Count active circuits for the primary water trend, not room demand."""
+        if not self._split_operation:
+            return 1 if number(data.get(SECOND_OPERATION, 0)) == 0 else None
+        if (
+            SECOND_OPERATION not in data
+            or number(data.get("airState.miscFuncState.hotWater")) != 0
+            or number(data.get("airState.miscFuncState.awhpTempSwitch")) != 1
+        ):
+            return None
+        operation = self._operation(data)
+        if operation == ALL_ON:
+            return 2
+        return 1 if operation == 1 else None
+
     def _check_commands(self, data: dict, now: int) -> None:
         for key, cmd in self.commands.items():
             if cmd.status != "pending":
@@ -95,7 +131,10 @@ class HeatPumpReports:
             elif (
                 self.timestamp
                 and self.timestamp > cmd.issued
-                and number(data.get(key)) == cmd.value
+                and (
+                    self._operation(data) if key == OPERATION else number(data.get(key))
+                )
+                == cmd.value
             ):
                 cmd.status = "confirmed"
 
@@ -181,6 +220,7 @@ class HeatPumpReports:
     def observe_heat(self, data: dict, *, water_heat: bool) -> None:
         """Flag a cold, flat water circuit without diagnosing a compressor fault."""
         stamp = self.timestamp
+        circuits = self._water_circuits(data)
         inlet, outlet, target = (number(data.get(k)) for k in (INLET, OUTLET, TARGET))
         if (
             self.kind != "fresh"
@@ -191,7 +231,7 @@ class HeatPumpReports:
             or target is None
             or min(inlet, outlet, target) <= 0
             or number(data.get("airState.miscFuncState.hotWater", 0)) != 0
-            or number(data.get("airState.2nd.operation", 0)) != 0
+            or circuits is None
             or number(data.get("airState.diagCode", 0)) != 0
         ):
             self._baseline = None
@@ -200,11 +240,15 @@ class HeatPumpReports:
         if target - outlet < 2:
             self._baseline = None
             self.heating = "near_target"
-        elif not self._baseline or self._baseline[1] != target:
-            self._baseline = (stamp, target, outlet)
+        elif (
+            not self._baseline
+            or self._baseline[1] != target
+            or self._baseline[3] != circuits
+        ):
+            self._baseline = (stamp, target, outlet, circuits)
             self.heating = "observing"
         elif outlet - self._baseline[2] >= 1:
-            self._baseline = (stamp, target, outlet)
+            self._baseline = (stamp, target, outlet, circuits)
             self.heating = "rising"
         elif stamp - self._baseline[0] >= OBSERVATION_MS:
             self.heating = "no_rise" if outlet - inlet < 2 else "temperature_difference"

@@ -561,7 +561,9 @@ class AirConditionerDevice(Device):
         """Track evidence only on ThinQ 2 air-to-water equipment."""
         if self._should_poll or not self.is_air_to_water:
             return None
-        return HeatPumpReports()
+        return HeatPumpReports(
+            split_operation=self.device_info.model_name == "AWHP_019101_WW"
+        )
 
     @cached_property
     def is_water_heater_supported(self):

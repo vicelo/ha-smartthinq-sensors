@@ -46,7 +46,7 @@ async def pump(hass, request):
     def enum(values):
         return {"data_type": "enum", "value_mapping": values}
 
-    model_type, initial = getattr(request, "param", ("AWHP", HEATING))
+    model_type, initial, *model_name = getattr(request, "param", ("AWHP", HEATING))
     model = {
         "Info": {"modelType": model_type},
         "ControlDevice": {},
@@ -57,10 +57,22 @@ async def pump(hass, request):
             SOURCE: enum({"0": "@AIR", "1": "@WATER"}),
         },
     }
+    if model_name:
+        model["Value"][POWER]["value_mapping"].update(
+            {
+                "256": ACOp.LEFT_ON.value,
+                "257": ACOp.ALL_ON.value,
+            }
+        )
     read = AsyncMock(return_value={"snapshot": initial})
     write = AsyncMock(return_value={})
     device = DeviceInfo(
-        {"deviceId": "test-pump", "deviceType": 401, "platformType": "thinq2"}
+        {
+            "deviceId": "test-pump",
+            "deviceType": 401,
+            "platformType": "thinq2",
+            "modelName": model_name[0] if model_name else "test",
+        }
     )
     client = SimpleNamespace(
         emulation=False,
@@ -525,3 +537,49 @@ async def test_partial_report_cannot_confirm_a_matching_setpoint(hass, pump):
     state = hass.states.get(entity_id)
     assert state.state == "heat"
     assert state.attributes["thinq_commands"]["target"] == "unconfirmed"
+
+
+@pytest.mark.parametrize("pump", [("AWHP", IDLE, "AWHP_019101_WW")], indirect=True)
+async def test_two_circuit_confirmation_and_water_measurements(hass, pump):
+    entity, coordinator, read, write = pump
+    await hass.services.async_call(
+        "climate",
+        "set_hvac_mode",
+        {"entity_id": entity, "hvac_mode": "heat"},
+        blocking=True,
+    )
+    writes = [c.args for c in write.await_args_list if c.args[1] == "basicCtrl"]
+    assert [c[3] for c in writes] == [POWER, OP_MODE]
+    assert int(writes[0][4]) == 257
+    assert hass.states.get(entity).state == "off"
+    stamp = int(time() * 1000)
+    for i, (second, outlet, acknowledgement, trend) in enumerate(
+        (
+            (0, 20, "pending", "observing"),
+            (1, 23, "confirmed", "observing"),
+            (1, 27, "confirmed", "rising"),
+        )
+    ):
+        read.return_value = {
+            "snapshot": {
+                **HEATING,
+                "timestamp": stamp + 1000 * (i + 1),
+                "online": True,
+                INLET: 18,
+                OUTLET: outlet,
+                "airState.2nd.operation": second,
+                "airState.diagCode": 0,
+                "airState.miscFuncState.hotWater": 0,
+            }
+        }
+        await coordinator.async_refresh()
+        state = hass.states.get(entity)
+        assert state.state == "heat"
+        assert state.attributes["thinq_commands"]["operation"] == acknowledgement
+        assert state.attributes["water_heating_trend"] == trend
+    await coordinator.async_refresh()
+    state = hass.states.get(entity)
+    assert state.attributes["thinq_report"] == "replayed"
+    assert state.attributes["water_heating_trend"] == "unknown"
+    assert state.attributes.get("current_temperature") is None
+    assert [c.args for c in write.await_args_list if c.args[1] == "basicCtrl"] == writes
