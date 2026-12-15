@@ -583,3 +583,56 @@ async def test_two_circuit_confirmation_and_water_measurements(hass, pump):
     assert state.attributes["water_heating_trend"] == "unknown"
     assert state.attributes.get("current_temperature") is None
     assert [c.args for c in write.await_args_list if c.args[1] == "basicCtrl"] == writes
+
+
+@pytest.mark.parametrize("start", [True, False], ids=["start", "stop"])
+@pytest.mark.parametrize("pump", [("AWHP", IDLE, "AWHP_019101_WW")], indirect=True)
+async def test_duplicate_operation_between_report_and_poll(hass, pump, start):
+    """Two controller cycles can run before Home Assistant polls LG again."""
+    entity, coordinator, read, write = pump
+    origin = int(time() * 1000)
+    base = {
+        **HEATING,
+        "online": True,
+        "airState.diagCode": 0,
+        "airState.miscFuncState.hotWater": 0,
+    }
+    second = "airState.2nd.operation"
+    read.return_value = {
+        "snapshot": {
+            **base,
+            POWER: int(not start),
+            second: int(not start),
+            "timestamp": origin - 1000,
+        }
+    }
+    await coordinator.async_refresh()
+    prefix = "custom_components.smartthinq_sensors.wideq.devices"
+    for delay in (0, 120):
+        with patch(f"{prefix}.ac.time", return_value=origin / 1000 + delay):
+            await hass.services.async_call(
+                "climate",
+                "set_hvac_mode" if start else "turn_off",
+                {"entity_id": entity, **({"hvac_mode": "heat"} if start else {})},
+                blocking=True,
+            )
+        state = hass.states.get(entity)
+        assert state.state == ("off" if start else "heat")
+        assert state.attributes["thinq_commands"]["operation"] == "pending"
+    calls = len(write.await_args_list)
+    assert sum(c.args[3] == POWER for c in write.await_args_list) == 2
+    read.return_value = {
+        "snapshot": {
+            **base,
+            POWER: int(start),
+            second: int(start),
+            "timestamp": origin + 500,
+        }
+    }
+    with patch(f"{prefix}.awhp.time", return_value=origin / 1000 + 145):
+        await coordinator.async_refresh()
+    state = hass.states.get(entity)
+    assert state.state == ("heat" if start else "off")
+    assert state.attributes["thinq_commands"]["operation"] == "confirmed"
+    # Polling renews ThinQ monitoring but must not send any new controls.
+    assert all(c.args[1] == "allEventEnable" for c in write.await_args_list[calls:])

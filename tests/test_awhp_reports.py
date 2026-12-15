@@ -246,3 +246,98 @@ def test_split_missing_second_requires_self_contained_native_ack():
     reports.sent(OP, 0, START + 121000)
     assert feed(reports, 3, **{OP: 0, "airState.diagCode": 0})
     assert reports.commands[OP].status == "pending"
+
+
+@pytest.mark.parametrize(("value", "power"), [(257, 1), (0, 0)])
+def test_retry_before_poll_keeps_first_split_operation(value, power):
+    """The device changed after the first request but before its duplicate."""
+    reports = HeatPumpReports(split_operation=True)
+    reports.sent(OP, value, START)
+    reports.sent(OP, str(value), START + 120_000)
+    assert reports.commands[OP].status == "pending"
+    assert feed(
+        reports,
+        3,
+        **{**DUAL, OP: power, SECOND: power, "timestamp": START + 500},
+    )
+    assert reports.commands[OP].status == "confirmed"
+
+
+def test_duplicate_does_not_extend_confirmation_deadline():
+    """Repeating a request every two minutes must not hide a timeout."""
+    reports = HeatPumpReports(split_operation=True)
+    for minute in range(0, 20, 2):
+        reports.sent(OP, 257, START + minute * 60_000)
+    feed(reports, 20, **DUAL)
+    assert reports.commands[OP].status == "unconfirmed"
+    reports.sent(OP, 257, START + 21 * 60_000)
+    feed(reports, 22, timestamp=START + 20 * 60_000 + 1, **DUAL)
+    assert reports.commands[OP].status == "pending"
+
+
+def test_successful_or_disconnected_operation_is_not_reused():
+    reports = HeatPumpReports(split_operation=True)
+    reports.sent(OP, 257, START)
+    feed(reports, 1, **DUAL)
+    assert reports.commands[OP].status == "confirmed"
+    reports.sent(OP, 257, START + 120_000)
+    feed(reports, 3, timestamp=START + 90_000, **DUAL)
+    assert reports.commands[OP].status == "pending"
+    reports.disconnected()
+    reports.sent(OP, 257, START + 240_000)
+    feed(reports, 5, timestamp=START + 210_000, **DUAL)
+    assert reports.commands[OP].status == "pending"
+
+
+def test_opposite_request_breaks_split_confirmation_window():
+    reports = HeatPumpReports(split_operation=True)
+    reports.sent(OP, 257, START)
+    reports.sent(OP, 0, START + 60_000)
+    reports.sent(OP, 257, START + 120_000)
+    feed(reports, 3, timestamp=START + 30_000, **DUAL)
+    assert reports.commands[OP].status == "pending"
+    feed(reports, 4, **DUAL)
+    assert reports.commands[OP].status == "confirmed"
+
+
+def test_out_of_order_opposite_response_cannot_override_newest_request():
+    reports = HeatPumpReports(split_operation=True)
+    reports.sent(OP, 257, START)
+    reports.sent(OP, 257, START + 120_000)
+    reports.sent(OP, 0, START + 60_000)
+    feed(reports, 3, timestamp=START + 30_000, **DUAL)
+    assert reports.commands[OP].value == 257
+    assert reports.commands[OP].status == "pending"
+    feed(reports, 4, **DUAL)
+    assert reports.commands[OP].status == "confirmed"
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "split"),
+    [(TARGET, 45, True), ("airState.opMode", 4, True), (OP, 1, False), (OP, 0, False)],
+)
+def test_independent_writes_still_require_the_latest_timestamp(key, value, split):
+    reports = HeatPumpReports(split_operation=split)
+    reports.sent(key, value, START)
+    reports.sent(key, value, START + 120_000)
+    feed(reports, 3, **{**DUAL, key: value, "timestamp": START + 500})
+    assert reports.commands[key].status == "pending"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"timestamp": START},
+        {"timestamp": START - 1},
+        {"online": None},
+        {"airState.diagCode": 12},
+        {SECOND: 0},
+        {SECOND: None},
+    ],
+)
+def test_duplicate_cannot_confirm_without_fresh_consistent_feedback(change):
+    reports = HeatPumpReports(split_operation=True)
+    reports.sent(OP, 257, START)
+    reports.sent(OP, 257, START + 120_000)
+    feed(reports, 3, **{**DUAL, "timestamp": START + 500, **change})
+    assert reports.commands[OP].status == "pending"

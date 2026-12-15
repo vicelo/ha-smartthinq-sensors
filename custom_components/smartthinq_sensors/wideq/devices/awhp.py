@@ -40,10 +40,11 @@ def number(value) -> float | None:
 
 @dataclass
 class Command:
-    """The most recent request per field, without a retry queue."""
+    """Track the observation window separately from request ordering."""
 
     value: float
     issued: int
+    last_issued: int
     status: str = "pending"
 
 
@@ -69,9 +70,32 @@ class HeatPumpReports:
 
     def sent(self, key: str, value, issued: int) -> None:
         """Track an accepted command, never overwrite a measured field."""
-        if key in self.commands and self.commands[key].issued > issued:
-            return  # A newer request finished before this network call.
-        self.commands[key] = Command(float(value), issued)
+        requested = float(value)
+        previous = self.commands.get(key)
+        if previous and previous.last_issued > issued:
+            # A late response cannot replace a newer request. An intervening
+            # reversal does break a run of otherwise identical requests.
+            if (
+                previous.status == "pending"
+                and previous.issued < issued
+                and previous.value != requested
+            ):
+                previous.issued = previous.last_issued
+            return
+        if (
+            self._split_operation
+            and key == OPERATION
+            and requested in (0, ALL_ON)
+            and previous
+            and previous.status == "pending"
+            and previous.value == requested
+            and issued - previous.issued < OBSERVATION_MS
+        ):
+            # The controller can repeat the same demand before our next poll.
+            # Keep both the original evidence threshold and its timeout.
+            previous.last_issued = issued
+            return
+        self.commands[key] = Command(requested, issued, issued)
 
     def missed(self, reason: str = "missing") -> None:
         """An absence of evidence breaks the observation period."""
