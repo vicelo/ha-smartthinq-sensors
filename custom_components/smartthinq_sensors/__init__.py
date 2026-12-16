@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
 
+from aiohttp import ClientConnectionError, ClientPayloadError, ClientSSLError
 from homeassistant.components import persistent_notification
-from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
+from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry, ConfigEntryState
 from homeassistant.const import (
     CONF_CLIENT_ID,
     CONF_REGION,
@@ -28,7 +29,7 @@ from homeassistant.helpers.dispatcher import (
     async_dispatcher_send,
 )
 from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
@@ -56,7 +57,9 @@ from .wideq import (
 from .wideq.core_async import ClientAsync
 from .wideq.core_exceptions import (
     AuthenticationError,
+    DelayedResponseError,
     InvalidCredentialError,
+    InvalidResponseError,
     MonitorRefreshError,
     MonitorUnavailableError,
     NotConnectedError,
@@ -79,6 +82,18 @@ SMARTTHINQ_PLATFORMS = [
 
 AUTH_RETRY = "auth_retry"
 MAX_AUTH_RETRY = 4
+SETUP_RETRY_DELAY = "setup_retry_delay"
+INITIAL_RETRY_SECONDS = 60
+MAX_RETRY_SECONDS = 900
+TRANSIENT_ERRORS = (
+    TimeoutError,
+    ConnectionError,
+    ClientConnectionError,
+    ClientPayloadError,
+    NotConnectedError,
+    DelayedResponseError,
+    InvalidResponseError,
+)
 
 MAX_DISC_COUNT = 4
 SIGNAL_RELOAD_ENTRY = f"{DOMAIN}_reload_entry"
@@ -198,6 +213,30 @@ def _migrate_old_config_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     )
 
 
+@callback
+def _schedule_setup_retry(hass: HomeAssistant, entry: ConfigEntry, delay: int) -> None:
+    """Keep the scan interval editable while waiting for ThinQ to recover."""
+    data = hass.data[DOMAIN]
+
+    @callback
+    def retry(_now: datetime) -> None:
+        # A manual reload may have replaced this setup while the timer was queued.
+        if (
+            hass.is_stopping
+            or entry.state is not ConfigEntryState.LOADED
+            or entry.disabled_by is not None
+            or hass.data.get(DOMAIN) is not data
+            or CLIENT in data
+            or SETUP_RETRY_DELAY in data
+        ):
+            return
+        data[SETUP_RETRY_DELAY] = min(2 * delay, MAX_RETRY_SECONDS)
+        hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    _LOGGER.warning("ThinQ setup incomplete, retrying in %s seconds", delay)
+    entry.async_on_unload(async_call_later(hass, delay, retry))
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up SmartThinQ integration from a config entry."""
 
@@ -239,6 +278,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     await hass.config_entries.async_forward_entry_setups(entry, [Platform.NUMBER])
     entry.async_on_unload(entry.add_update_listener(_options_update_listener))
+    retry_delay = hass.data[DOMAIN].pop(SETUP_RETRY_DELAY, INITIAL_RETRY_SECONDS)
 
     log_info: bool = hass.data[DOMAIN].get(SIGNAL_RELOAD_ENTRY, 0) < 2
     if log_info:
@@ -284,13 +324,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.warning(
                 "Connection not available. ThinQ platform not ready", exc_info=exc
             )
-        # Keep the entry loaded so the number entity is usable and the user
-        # can adjust scan_interval; reload the entry once LG is reachable.
+        if isinstance(exc, TRANSIENT_ERRORS) and not isinstance(exc, ClientSSLError):
+            _schedule_setup_retry(hass, entry, retry_delay)
         return True
 
     if not client.has_devices:
-        _LOGGER.error("No ThinQ devices found. Component setup aborted")
-        return False
+        await client.close()
+        _schedule_setup_retry(hass, entry, retry_delay)
+        return True
 
     _LOGGER.debug("ThinQ client connected")
 
@@ -304,12 +345,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "Connection not available. ThinQ platform not ready", exc_info=exc
             )
         await client.close()
+        if isinstance(exc, TRANSIENT_ERRORS) and not isinstance(exc, ClientSSLError):
+            _schedule_setup_retry(hass, entry, retry_delay)
         return True
 
-    if discovered_devices is None:
+    # A missing model can also return no devices without raising. Do not
+    # reconcile a partial inventory against the device registry.
+    if discovered_devices is None or any(
+        device.model_name == "AWHP_019101_WW"
+        and not discovered_devices.get(device.device_id)
+        for device in client.devices or ()
+    ):
         await client.close()
-        _LOGGER.warning("ThinQ platform not ready: no devices found")
+        _schedule_setup_retry(hass, entry, retry_delay)
         return True
+
+    if retry_delay > INITIAL_RETRY_SECONDS:
+        _LOGGER.info("ThinQ device discovery recovered after startup retry")
 
     # remove device not available anymore
     dev_ids = [v for ids in discovered_devices.values() for v in ids]
@@ -384,6 +436,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         reload = data.get(SIGNAL_RELOAD_ENTRY, 0)
         if reload > 0:
             hass.data[DOMAIN] = {SIGNAL_RELOAD_ENTRY: reload}
+        if SETUP_RETRY_DELAY in data:
+            hass.data.setdefault(DOMAIN, {})[SETUP_RETRY_DELAY] = data[
+                SETUP_RETRY_DELAY
+            ]
         if (client := data.get(CLIENT)) is not None:
             await client.close()
     return unload_ok

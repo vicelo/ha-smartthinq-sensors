@@ -2,7 +2,7 @@
 
 from time import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -39,14 +39,12 @@ HEATING = {
 }
 
 
-@pytest.fixture
-async def pump(hass, request):
-    """Run the integration with the ThinQ session replaced at the network boundary."""
+def pump_client(model_type, initial, model_name=None):
+    """Fake ThinQ only at the network boundary."""
 
     def enum(values):
         return {"data_type": "enum", "value_mapping": values}
 
-    model_type, initial, *model_name = getattr(request, "param", ("AWHP", HEATING))
     model = {
         "Info": {"modelType": model_type},
         "ControlDevice": {},
@@ -71,10 +69,10 @@ async def pump(hass, request):
             "deviceId": "test-pump",
             "deviceType": 401,
             "platformType": "thinq2",
-            "modelName": model_name[0] if model_name else "test",
+            "modelName": model_name or "test",
         }
     )
-    client = SimpleNamespace(
+    return SimpleNamespace(
         emulation=False,
         has_devices=True,
         devices=[device],
@@ -84,6 +82,9 @@ async def pump(hass, request):
         local_lang_pack=AsyncMock(return_value={}),
         session=SimpleNamespace(get_device_v2_settings=read, device_v2_controls=write),
     )
+
+
+def pump_entry(hass):
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={
@@ -94,6 +95,17 @@ async def pump(hass, request):
         },
     )
     entry.add_to_hass(hass)
+    return entry
+
+
+@pytest.fixture
+async def pump(hass, request):
+    """Run the integration with the ThinQ session replaced at the network boundary."""
+
+    client = pump_client(*getattr(request, "param", ("AWHP", HEATING)))
+    read = client.session.get_device_v2_settings
+    write = client.session.device_v2_controls
+    entry = pump_entry(hass)
     with patch(
         "custom_components.smartthinq_sensors.LGEAuthentication.create_client_from_token",
         return_value=client,
@@ -636,3 +648,139 @@ async def test_duplicate_operation_between_report_and_poll(hass, pump, start):
     assert state.attributes["thinq_commands"]["operation"] == "confirmed"
     # Polling renews ThinQ monitoring but must not send any new controls.
     assert all(c.args[1] == "allEventEnable" for c in write.await_args_list[calls:])
+
+
+@pytest.fixture
+def retry_timers():
+    """Capture only the integration's timers, never the HA scheduler."""
+    calls = []
+
+    def schedule(hass, delay, callback):
+        cancel = Mock(return_value=None)
+        calls.append((delay, callback, cancel))
+        return cancel
+
+    with patch(
+        "custom_components.smartthinq_sensors.async_call_later",
+        new=schedule,
+        create=True,
+    ):
+        yield calls
+
+
+@pytest.mark.parametrize("stage", ["connect", "model", "language", "empty_model"])
+async def test_startup_retry_recovers_pump_without_commands(hass, retry_timers, stage):
+    """Retry a failed startup with a fresh client, using real HA reloads."""
+    entry = pump_entry(hass)
+    failed = pump_client("AWHP", IDLE, "AWHP_019101_WW")
+    healthy = pump_client("AWHP", IDLE, "AWHP_019101_WW")
+    if stage == "model":
+        failed.model_url_info.side_effect = TimeoutError()
+    elif stage == "language":
+        failed.local_lang_pack.side_effect = ConnectionResetError()
+    elif stage == "empty_model":
+        failed.model_url_info.side_effect = [None]
+    first = TimeoutError() if stage == "connect" else failed
+    with patch(
+        "custom_components.smartthinq_sensors.LGEAuthentication.create_client_from_token",
+        side_effect=[first, healthy],
+    ) as connect:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        try:
+            await hass.async_block_till_done()
+            assert not hass.states.async_all("climate")
+            [number] = hass.states.async_all("number")
+            assert len(retry_timers) == 1
+            if stage != "connect":
+                failed.close.assert_awaited_once()
+                failed.session.device_v2_controls.assert_not_awaited()
+            await hass.services.async_call(
+                "number",
+                "set_value",
+                {"entity_id": number.entity_id, "value": 480},
+                blocking=True,
+            )
+            await hass.async_block_till_done()
+            delay, retry, cancel = retry_timers[0]
+            assert delay == 60
+            cancel.assert_not_called()
+            retry(None)
+            await hass.async_block_till_done()
+            assert connect.await_count == 2
+            [entity] = hass.states.async_all("climate")
+            assert entity.state == "off"
+            [number] = hass.states.async_all("number")
+            assert float(number.state) == 480
+            [pump] = hass.data[DOMAIN][LGE_DEVICES][DeviceType.AC]
+            assert pump.coordinator.update_interval.total_seconds() == 480
+            assert len(retry_timers) == 1
+            assert all(
+                call.args[1] == "allEventEnable"
+                for call in healthy.session.device_v2_controls.await_args_list
+            )
+            healthy.close.assert_not_awaited()
+        finally:
+            await hass.config_entries.async_unload(entry.entry_id)
+    healthy.close.assert_awaited_once()
+
+
+async def test_startup_retry_backoff_and_cancel(hass, retry_timers):
+    """Slow down during an outage and cancel on unload, even for a queued callback."""
+    entry = pump_entry(hass)
+    with patch(
+        "custom_components.smartthinq_sensors.LGEAuthentication.create_client_from_token",
+        side_effect=TimeoutError(),
+    ) as connect:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        try:
+            for index, seconds in enumerate((60, 120, 240, 480, 900, 900)):
+                await hass.async_block_till_done()
+                assert len(retry_timers) == index + 1
+                delay, retry, cancel = retry_timers[-1]
+                assert delay == seconds
+                assert connect.await_count == index + 1
+                if index < 5:
+                    retry(None)
+                    retry(None)
+        finally:
+            await hass.config_entries.async_unload(entry.entry_id)
+        cancel.assert_called_once()
+        retry(None)
+        await hass.async_block_till_done()
+        assert connect.await_count == 6
+
+
+async def test_manual_recovery_cancels_stale_retry(hass, retry_timers):
+    entry = pump_entry(hass)
+    client = pump_client("AWHP", IDLE, "AWHP_019101_WW")
+    with patch(
+        "custom_components.smartthinq_sensors.LGEAuthentication.create_client_from_token",
+        side_effect=[TimeoutError(), client],
+    ) as connect:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        try:
+            await hass.async_block_till_done()
+            _, retry, cancel = retry_timers[0]
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            cancel.assert_called_once()
+            retry(None)
+            await hass.async_block_till_done()
+            assert connect.await_count == 2
+            assert len(hass.states.async_all("climate")) == 1
+        finally:
+            await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("error", [UseOfficialAPIError(code=9012), ValueError()])
+async def test_non_transient_setup_failure_does_not_retry(hass, retry_timers, error):
+    entry = pump_entry(hass)
+    with patch(
+        "custom_components.smartthinq_sensors.LGEAuthentication.create_client_from_token",
+        side_effect=error,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        try:
+            await hass.async_block_till_done()
+            assert not retry_timers
+        finally:
+            await hass.config_entries.async_unload(entry.entry_id)
