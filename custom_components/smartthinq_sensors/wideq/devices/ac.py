@@ -6,10 +6,12 @@ from enum import Enum
 import logging
 from time import time
 
+from aiohttp import ClientError
+
 from ..backports.functools import cached_property
 from ..const import AirConditionerFeatures, TemperatureUnit
 from ..core_async import ClientAsync
-from ..core_exceptions import InvalidRequestError
+from ..core_exceptions import APIError, InvalidRequestError, UseOfficialAPIError
 from ..core_util import TempUnitConversion
 from ..device import Device, DeviceStatus
 from ..device_info import DeviceInfo
@@ -936,9 +938,21 @@ class AirConditionerDevice(Device):
         if track and number(value) is None:
             raise ValueError(f"Invalid heat pump command for {key}")
         issued = int(time() * 1000)
-        await super().set(
-            ctrl_key, command, key=key, value=value, data=data, ctrl_path=ctrl_path
-        )
+        if track and self.reports.awaiting_feedback(key, value, issued):
+            return
+        try:
+            await super().set(
+                ctrl_key, command, key=key, value=value, data=data, ctrl_path=ctrl_path
+            )
+        except (APIError, OSError, ClientError) as err:
+            if track:
+                reason = (
+                    "official_api_required"
+                    if isinstance(err, UseOfficialAPIError)
+                    else "communication_error"
+                )
+                self.reports.failed(key, issued, reason)
+            raise
         if track:
             self.reports.sent(key, value, issued)
             return

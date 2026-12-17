@@ -341,3 +341,50 @@ def test_duplicate_cannot_confirm_without_fresh_consistent_feedback(change):
     reports.sent(OP, 257, START + 120_000)
     feed(reports, 3, **{**DUAL, "timestamp": START + 500, **change})
     assert reports.commands[OP].status == "pending"
+
+
+def test_only_identical_pending_operation_is_coalesced_for_one_cycle():
+    reports = HeatPumpReports(split_operation=True)
+    assert feed(reports, 0, **DUAL)
+    reports.sent(OP, 0, START + 1)
+    assert reports.awaiting_feedback(OP, "0", START + 120_001)
+    assert not reports.awaiting_feedback(OP, 257, START + 120_001)
+    assert not reports.awaiting_feedback(OP, 0, START + 150_001)
+    assert not reports.awaiting_feedback(OP, 0, START)
+    assert feed(reports, 2, **DUAL)
+    assert not reports.awaiting_feedback(OP, 0, START + 125_000)
+
+
+def test_late_errors_and_successes_respect_request_order():
+    reports = HeatPumpReports(split_operation=True)
+    assert feed(reports, 0, **DUAL)
+    reports.sent(OP, 0, START + 10)
+    reports.failed(OP, START + 9, "official_api_required")
+    assert reports.attributes["thinq_commands"]["operation"] == "pending"
+    reports.failed(OP, START + 30, "official_api_required")
+    reports.sent(OP, 257, START + 20)
+    reports.failed(OP, START + 25, "communication_error")
+    assert reports.attributes["thinq_commands"]["operation"] == "rejected"
+    assert not reports.awaiting_feedback(OP, 257, START + 100)
+    reports.sent(OP, 257, START + 40)
+    assert "thinq_command_errors" not in reports.attributes
+    assert feed(reports, 1, **DUAL)
+    assert reports.attributes["thinq_commands"]["operation"] == "confirmed"
+
+
+def test_identical_stop_still_allowed_after_missing_data():
+    reports = HeatPumpReports(split_operation=True)
+    assert feed(reports, 0, **DUAL)
+    reports.sent(OP, 0, START + 1000)
+    reports.missed()
+    assert not reports.awaiting_feedback(OP, 0, START + 120_000)
+
+
+def test_no_coalescing_or_status_change_for_other_heat_pumps():
+    reports = HeatPumpReports()
+    assert feed(reports, 0)
+    reports.sent(OP, 0, START + 1)
+    assert not reports.awaiting_feedback(OP, 0, START + 120_000)
+    reports.failed(OP, START + 120_000, "official_api_required")
+    assert reports.attributes["thinq_commands"] == {"operation": "pending"}
+    assert "thinq_command_errors" not in reports.attributes

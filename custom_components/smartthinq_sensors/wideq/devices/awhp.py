@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import isfinite
 from time import time
@@ -14,9 +15,12 @@ MAX_SAMPLE_GAP_MS = 10 * 60_000 + 30_000
 OPERATION = "airState.operation"
 SECOND_OPERATION = "airState.2nd.operation"
 ALL_ON = 257
+MODE = "airState.opMode"
+# Cover one two-minute controller cycle, never the full confirmation window.
+DUPLICATE_WINDOW_MS = 150_000
 COMMAND_FIELDS = {
     OPERATION: "operation",
-    "airState.opMode": "mode",
+    MODE: "mode",
     "airState.tempState.target": "target",
     "airState.tempState.hotWaterTarget": "hot_water_target",
     "airState.miscFuncState.hotWater": "hot_water",
@@ -56,6 +60,10 @@ class HeatPumpReports:
         self.timestamp: int | None = None
         self.kind = "missing"
         self.commands: dict[str, Command] = {}
+        # Keep accepted requests for mode limits and observation. A rejected
+        # replacement must never inherit their confirmation.
+        self._errors: dict[str, tuple[int, str]] = {}
+        self.on_command_error: Callable[[], None] | None = None
         self.heating = "unknown"
         self.power = "unknown"
         self._baseline: tuple[int, float, float, int] | None = None
@@ -68,9 +76,62 @@ class HeatPumpReports:
         """Whether instantaneous readings must be withheld."""
         return self.kind not in ("fresh", "unclocked")
 
+    @property
+    def stop_pending(self) -> bool:
+        """A new heat demand must reverse an accepted stop even before a poll."""
+        power = self.commands.get(OPERATION)
+        return (
+            self._split_operation
+            and power is not None
+            and power.status == "pending"
+            and power.value == 0
+        )
+
+    def awaiting_feedback(self, key: str, value, issued: int) -> bool:
+        """Coalesce only a recently accepted, identical dual-circuit request."""
+        if (
+            not self._split_operation
+            or key not in (OPERATION, MODE)
+            or key in self._errors
+            or self.timestamp is None
+            or self.kind not in ("fresh", "standby", "replayed")
+        ):
+            return False
+        previous = self.commands.get(key)
+        if (
+            not previous
+            or previous.status != "pending"
+            or previous.value != number(value)
+            or self.timestamp > previous.last_issued
+            or not 0 <= issued - previous.last_issued < DUPLICATE_WINDOW_MS
+        ):
+            return False
+        if key == OPERATION:
+            return previous.value in (0, ALL_ON)
+        # A new power cycle may require the same mode to be sent again.
+        power = self.commands.get(OPERATION)
+        return not power or power.last_issued <= previous.last_issued
+
+    def failed(self, key: str, issued: int, reason: str) -> None:
+        """Expose the latest failed attempt without resending it or changing state."""
+        if not self._split_operation:
+            return
+        previous = self.commands.get(key)
+        error = self._errors.get(key)
+        if (previous and previous.last_issued > issued) or (
+            error and error[0] > issued
+        ):
+            return
+        self._errors[key] = (issued, reason)
+        if self.on_command_error:
+            self.on_command_error()
+
     def sent(self, key: str, value, issued: int) -> None:
         """Track an accepted command, never overwrite a measured field."""
         requested = float(value)
+        error = self._errors.get(key)
+        if error and issued >= error[0]:
+            del self._errors[key]
         previous = self.commands.get(key)
         if previous and previous.last_issued > issued:
             # A late response cannot replace a newer request. An intervening
@@ -282,12 +343,17 @@ class HeatPumpReports:
     @property
     def attributes(self) -> dict:
         """Expose stable evidence, not a local clock ticking on every refresh."""
+        commands = {COMMAND_FIELDS[k]: v.status for k, v in self.commands.items()}
+        errors = {COMMAND_FIELDS[k]: reason for k, (_, reason) in self._errors.items()}
+        for field, reason in errors.items():
+            commands[field] = (
+                "rejected" if reason == "official_api_required" else "unconfirmed"
+            )
         return {
             "thinq_report": self.kind,
             "thinq_timestamp_ms": self.timestamp,
             "thinq_power": self.power,
             "water_heating_trend": self.heating,
-            "thinq_commands": {
-                COMMAND_FIELDS[k]: v.status for k, v in self.commands.items()
-            },
+            "thinq_commands": commands,
+            **({"thinq_command_errors": errors} if errors else {}),
         }

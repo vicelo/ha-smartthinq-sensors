@@ -632,7 +632,9 @@ async def test_duplicate_operation_between_report_and_poll(hass, pump, start):
         assert state.state == ("off" if start else "heat")
         assert state.attributes["thinq_commands"]["operation"] == "pending"
     calls = len(write.await_args_list)
-    assert sum(c.args[3] == POWER for c in write.await_args_list) == 2
+    assert [c.args[3] for c in write.await_args_list if c.args[1] == "basicCtrl"] == (
+        [POWER, OP_MODE] if start else [POWER]
+    )
     read.return_value = {
         "snapshot": {
             **base,
@@ -784,3 +786,160 @@ async def test_non_transient_setup_failure_does_not_retry(hass, retry_timers, er
             assert not retry_timers
         finally:
             await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("pump", [("AWHP", IDLE, "AWHP_019101_WW")], indirect=True)
+@pytest.mark.parametrize(
+    ("error", "status", "reason"),
+    [
+        (UseOfficialAPIError(code=9006), "rejected", "official_api_required"),
+        (UseOfficialAPIError(code=9012), "rejected", "official_api_required"),
+        (TimeoutError(), "unconfirmed", "communication_error"),
+    ],
+)
+async def test_failed_target_replaces_old_confirmation(
+    hass, pump, error, status, reason
+):
+    """The last accepted 30 °C must not acknowledge a failed request for 40 °C."""
+    entity, coordinator, read, write = pump
+
+    async def set_target(target):
+        await hass.services.async_call(
+            "climate",
+            "set_temperature",
+            {"entity_id": entity, "temperature": target},
+            blocking=True,
+        )
+
+    await set_target(30)
+    read.return_value = {
+        "snapshot": {**IDLE, TARGET: 30, "timestamp": int(time() * 1000) + 100}
+    }
+    await coordinator.async_refresh()
+    assert hass.states.get(entity).attributes["thinq_commands"]["target"] == "confirmed"
+
+    write.reset_mock()
+    read.reset_mock()
+    write.side_effect = error
+    with pytest.raises(type(error)):
+        await set_target(40)
+    write.assert_awaited_once()
+    read.assert_not_awaited()
+    attrs = hass.states.get(entity).attributes
+    assert attrs["temperature"] == 30
+    assert attrs["thinq_commands"] == {"target": status}
+    assert attrs["thinq_command_errors"] == {"target": reason}
+    assert coordinator.last_update_success
+
+    # A subsequent poll is free to observe a manual change. It must not
+    # retry or reinterpret the rejected write as a successful command.
+    write.side_effect = None
+    read.return_value = {
+        "snapshot": {**IDLE, TARGET: 40, "timestamp": int(time() * 1000) + 200}
+    }
+    await coordinator.async_refresh()
+    attrs = hass.states.get(entity).attributes
+    assert attrs["temperature"] == 40
+    assert attrs["thinq_commands"]["target"] == status
+    assert sum(c.args[1] == "basicCtrl" for c in write.await_args_list) == 1
+    await set_target(38)
+    attrs = hass.states.get(entity).attributes
+    assert "thinq_command_errors" not in attrs
+    assert attrs["thinq_commands"]["target"] == "pending"
+    read.return_value = {
+        "snapshot": {**IDLE, TARGET: 38, "timestamp": int(time() * 1000) + 300}
+    }
+    await coordinator.async_refresh()
+    assert hass.states.get(entity).attributes["thinq_commands"]["target"] == "confirmed"
+
+
+@pytest.mark.parametrize("pump", [("AWHP", IDLE, "AWHP_019101_WW")], indirect=True)
+@pytest.mark.parametrize("start", [True, False], ids=["on", "off"])
+async def test_rejected_operation_can_be_requested_again(hass, pump, start):
+    entity, coordinator, read, write = pump
+    if not start:
+        read.return_value = {
+            "snapshot": {
+                **IDLE,
+                POWER: 1,
+                "airState.2nd.operation": 1,
+                "timestamp": STAMP + 1,
+            }
+        }
+        await coordinator.async_refresh()
+    write.reset_mock()
+    mode = {"hvac_mode": "heat"} if start else {}
+    args = (
+        "climate",
+        "set_hvac_mode" if start else "turn_off",
+        {"entity_id": entity, **mode},
+    )
+    write.side_effect = UseOfficialAPIError(code=9012)
+    with pytest.raises(UseOfficialAPIError):
+        await hass.services.async_call(*args, blocking=True)
+    write.assert_awaited_once()
+    state = hass.states.get(entity)
+    assert state.state == ("off" if start else "heat")
+    assert state.attributes["thinq_commands"] == {"operation": "rejected"}
+    write.side_effect = None
+    await hass.services.async_call(*args, blocking=True)
+    assert sum(c.args[3] == POWER for c in write.await_args_list) == 2
+    state = hass.states.get(entity)
+    assert "thinq_command_errors" not in state.attributes
+    assert state.attributes["thinq_commands"]["operation"] == "pending"
+
+
+@pytest.mark.parametrize("pump", [("AWHP", IDLE, "AWHP_019101_WW")], indirect=True)
+async def test_partial_start_retries_only_rejected_mode(hass, pump):
+    entity, _, _, write = pump
+    args = ("climate", "set_hvac_mode", {"entity_id": entity, "hvac_mode": "heat"})
+    write.side_effect = [{}, UseOfficialAPIError(code=9006)]
+    with pytest.raises(UseOfficialAPIError):
+        await hass.services.async_call(*args, blocking=True)
+    state = hass.states.get(entity)
+    assert state.attributes["thinq_commands"] == {
+        "operation": "pending",
+        "mode": "rejected",
+    }
+    assert state.state == "off"
+    write.side_effect = None
+    await hass.services.async_call(*args, blocking=True)
+    assert [c.args[3] for c in write.await_args_list] == [POWER, OP_MODE, OP_MODE]
+    assert "thinq_command_errors" not in hass.states.get(entity).attributes
+
+
+@pytest.mark.parametrize(
+    "pump",
+    [
+        (
+            "AWHP",
+            {
+                **HEATING,
+                "airState.2nd.operation": 1,
+                "online": True,
+                "airState.diagCode": 0,
+                "timestamp": STAMP,
+            },
+            "AWHP_019101_WW",
+        )
+    ],
+    indirect=True,
+)
+async def test_heat_can_reverse_pending_stop_before_next_poll(hass, pump):
+    """The last heat report must not swallow a new demand after an accepted stop."""
+    entity, _, _, write = pump
+    await hass.services.async_call(
+        "climate", "turn_off", {"entity_id": entity}, blocking=True
+    )
+    assert hass.states.get(entity).state == "heat"
+    await hass.services.async_call(
+        "climate",
+        "set_hvac_mode",
+        {"entity_id": entity, "hvac_mode": "heat"},
+        blocking=True,
+    )
+    assert [(c.args[3], int(c.args[4])) for c in write.await_args_list] == [
+        (POWER, 0),
+        (POWER, 257),
+        (OP_MODE, 4),
+    ]

@@ -362,7 +362,8 @@ class LGEACClimate(LGEClimate):
             return
 
         operation_mode = self._operation_mode_for(hvac_mode)
-        if not self._api.state.is_on:
+        reports = self._device.reports
+        if not self._api.state.is_on or (reports and reports.stop_pending):
             await self._device.power(True)
         if operation_mode != HVAC_MODE_NONE:
             await self._device.set_op_mode(operation_mode)

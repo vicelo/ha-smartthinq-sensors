@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import logging
 
 from aiohttp import ClientConnectionError, ClientPayloadError, ClientSSLError
+
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry, ConfigEntryState
 from homeassistant.const import (
@@ -573,6 +574,9 @@ class LGEDevice:
 
         # Create status update coordinator
         await self._create_coordinator()
+        if reports := self.heat_pump_reports:
+            # Failed services do not reach the entity's normal update call.
+            reports.on_command_error = self.async_set_updated
 
         # Initialize device features
         _ = self._state.device_features
